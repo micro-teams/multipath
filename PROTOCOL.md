@@ -300,6 +300,31 @@ that server keeps the session.
 - A protocol violation in the session or mux layer (section 6) ends the session with a GOODBYE whose
   reason names the violation.
 
+### 5.6 A suspended client
+
+A client can be suspended: an app in the background, a frozen or throttled browser tab. While it is,
+none of its timers and none of its socket events run, but the clock does, and so do the server's
+timers. The rules of section 5.4 measure silence, and must not take the time the client itself did
+not run for silence of its links. A client that can be suspended therefore notices a suspension
+when it runs again: when the last time it ran (its last liveness tick or handled message) lies more
+than a suspension threshold in the past (both clients: max(2 s, 2 x (`pingMs` + `clientDeadMs`))).
+It does so before it handles anything else, including the messages its sockets have been holding.
+Its platform MAY also tell it directly.
+
+- When the suspension lasted at least `serverDeadMs`, the server heard nothing from any link for its
+  dead time and has ended the session (section 5.5). The client ends the session at once and starts
+  a new one without the random delay of section 4.2: a suspension ends one client's session, not
+  every client's, so there is no crowd to spread.
+- Otherwise the server may still hold the session. The suspension does not count as silence: the
+  dead time of every link, its progress deadline and any check for a write that does not drain start
+  again from the moment the client runs again, and the PING rounds sent before the suspension are
+  forgotten, so that a PONG of theirs is not taken for a round trip. The client then treats the
+  session as silent (section 5.4): it dials every line again at once, with mode `join`, into the same
+  session. If the server ended the session after all, the join is rejected and section 4.2 applies.
+
+The wire is unchanged by this section; it is a rule for the client alone. The Go client is a process
+that is not suspended and does not implement it.
+
 ## 6. Streams (mux)
 
 Mux frames are carried in the session byte stream, so they are reliable and ordered. Each is

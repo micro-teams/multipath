@@ -29,6 +29,11 @@ compatible with 0.2 on the wire and is served on its own path, so a 0.2 origin c
   waits behind the bytes queued ahead of it). The client keeps a session through an outage of every
   line until the server shows it lost it or no line has answered for the server's 10 s. Client
   status reports each line's soft state and smoothed round trip (`soft`, `rttMs`).
+- A suspended JavaScript client (an app in the background, a frozen tab) does not count the time it
+  did not run as silence of its links: when it runs again it redials every line into its session,
+  or, after a suspension of the server's dead time, starts a new session at once without the random
+  delay (`PROTOCOL.md` section 5.6). `client.resumed()` lets an app look for a suspension as soon as
+  it returns to the foreground.
 - Line list: a line may carry an `address` (an IP literal and a port). The Go client, and the
   JavaScript client created with `dialAddresses`, connect to it with no TLS server name and verify
   the certificate against the line's URL host, so a network that resets TLS by server name sees

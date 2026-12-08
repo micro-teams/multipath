@@ -22,13 +22,25 @@
 // round trip) without an inbound byte or with its writes stuck, after progressMs without ACK
 // progress while it carries unacknowledged data, or when its send queue is full.
 //
+// Those rules count time that passes, and a client can be suspended: a phone app in the background,
+// a frozen or throttled tab. Neither its timers nor its socket events run then, while the clock and
+// the server's timers do. A tick or a message that finds the last tick (or message) more than
+// suspendMs(limits) ago knows the client was suspended for that gap (PROTOCOL.md section 5.6). A gap
+// of serverDeadMs or more is a silence of every link for the server's dead time, in which the server
+// has ended the session: the client ends it at once too, as it would on the next tick. Otherwise the
+// gap is not counted as silence: the dead and progress clocks of every link and the stuck-write
+// check start again, the PING rounds sent before the gap are forgotten (a PONG of theirs is no round
+// trip), and onResumed(gapMs) tells the owner to redial every line into the session, as for a silent
+// one.
+//
 //   - SessionOptions: the limits, and the callbacks. deliver(bytes) receives the in-order bytes; if it
 //     throws, the session ends with a GOODBYE naming the violation (the mux reports violations this
 //     way). onLink(index, up, why) reports each link coming up or going down (a link replaced by a
 //     new one at its index is not reported going down); onSoft(index, soft) a link going soft down or
 //     answering again; onSilent() that no link answers, once each time the session falls silent;
-//     onEnd(why) the end, once. PEER_GOODBYE starts the reason of a session the server said goodbye
-//     to.
+//     onResumed(gapMs) that the session lived through a suspension of gapMs and its lines should be
+//     dialled again; onEnd(why) the end, once. PEER_GOODBYE starts the reason of a session the
+//     server said goodbye to.
 //
 //   - new Session(opt) creates a session with no links. Bytes sent before the first attach wait in
 //     the send buffer and are replayed onto the first link.
@@ -54,6 +66,10 @@
 //
 //   - session.end(why) ends the session at once; session.goodbye(why) first sends GOODBYE on every
 //     link and resolves once it has left, or after half a second.
+//
+//   - session.resumed(now) looks for a suspension at once instead of at the next tick, and returns
+//     whether it found one; an app calls it (through client.resumed()) when it returns to the
+//     foreground, so that nothing it does then uses a session the server has already ended.
 //
 //   - session.ended and session.reason say whether and why the session ended.
 //
@@ -97,6 +113,7 @@ export interface SessionOptions {
   onLink?(index: number, up: boolean, why: string): void;
   onSoft?(index: number, soft: boolean): void;
   onSilent?(): void;
+  onResumed?(gapMs: number): void;
   onEnd?(why: string): void;
 }
 
@@ -127,6 +144,10 @@ interface Attached {
 }
 
 const TICK_MS = 50;
+// A gap between ticks at least this long is a suspension, not a late timer: a busy event loop can
+// delay a tick by a second, and a gap shorter than two missed rounds changes nothing the rules
+// would not handle anyway.
+export const suspendMs = (l: Limits) => Math.max(2000, 2 * (l.pingMs + l.clientDeadMs));
 // Offsets beyond this cannot be held exactly in a number; no session gets near it.
 const MAX_OFFSET = Number.MAX_SAFE_INTEGER;
 
@@ -151,6 +172,8 @@ export class Session {
   private nextRound = 0;
   private silent = false; // no attached link answered the due round; onSilent was called
   private heardAt = 0; // the last inbound byte on any link
+  private tickAt = Date.now(); // the last tick or message: the client was running then
+  private resumedAt = 0; // the end of the last suspension: no link is judged silent before it
 
   constructor(private opt: SessionOptions) {
     this.limits = opt.limits;
@@ -303,6 +326,9 @@ export class Session {
   }
 
   private handle(a: Attached, msg: Uint8Array): void {
+    // After a suspension the socket's messages can come before the first tick: the suspension is
+    // found first, so that no PONG of a round before it is taken for a round trip.
+    this.resumed(Date.now());
     if (this.ended) return;
     const why = this.handleFrame(a, msg);
     if (why) this.drop(a, why);
@@ -440,6 +466,7 @@ export class Session {
   // onPong folds the round trip of a PING sent at `sent` (its nonce, in ms) into the link's smoothed
   // round trip, with the weight of RFC 6298.
   private onPong(a: Attached, sent: bigint): void {
+    if (Number(sent) < this.resumedAt) return; // sent before a suspension: no round trip
     const elapsed = Date.now() - Number(sent);
     if (elapsed < 0 || elapsed > 60_000) return; // not a nonce this client sent; nothing to learn
     const sample = Math.max(1, elapsed); // the clock counts whole ms; 0 would read as no measurement
@@ -474,7 +501,35 @@ export class Session {
     return this.rounds[0];
   }
 
+  resumed(now: number): boolean {
+    const gap = now - this.tickAt;
+    this.tickAt = now;
+    if (this.ended || gap < suspendMs(this.limits)) return false;
+    const before = now - gap;
+    if (this.live && gap >= this.limits.serverDeadMs) {
+      this.end(
+        `suspended for ${gap} ms, at least the server's dead time of ${this.limits.serverDeadMs} ms, so the server has ended the session`,
+      );
+      return true;
+    }
+    this.resumedAt = now;
+    // The server counts the gap as silence from the last frame it got, sent before the gap at the
+    // latest; so does the end of the session after serverDeadMs.
+    this.heardAt = Math.max(this.heardAt, before);
+    this.rounds = [];
+    this.nextRound = now;
+    this.silent = false;
+    for (const a of this.links) {
+      if (a === null) continue;
+      a.progressAt = now;
+      a.link.resumed(now);
+    }
+    this.opt.onResumed?.(gap);
+    return true;
+  }
+
   private tick(now: number): void {
+    this.resumed(now);
     this.flushAck();
     if (this.ended) return;
     const l = this.limits;
@@ -492,7 +547,7 @@ export class Session {
       this.heardAt = Math.max(this.heardAt, a.link.lastIn);
       const deadMs = Math.max(LINK_DEAD_MIN_MS, LINK_DEAD_RTTS * a.srtt);
       let why: string | null = null;
-      if (now - a.link.lastIn > deadMs) {
+      if (now - Math.max(a.link.lastIn, this.resumedAt) > deadMs) {
         why = `no inbound byte for ${Math.round(deadMs)} ms`;
       } else if (a.ackSeen < a.sentEnd && now - a.progressAt > l.progressMs) {
         why = `acknowledgement stalled for ${l.progressMs} ms with ${a.sentEnd - a.ackSeen} bytes outstanding`;
