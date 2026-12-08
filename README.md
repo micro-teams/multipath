@@ -478,8 +478,10 @@ what the browser fetches, the page what it fetches itself.
 `Client` methods: `fetch(input, init)` resolves when the response head arrives and streams the body;
 the stream is released as soon as the body is complete or abandoned, and an abort signal resets it.
 `openWebSocket(path, protocols)` opens a WebSocket to the entry's host. `live(timeoutMs)` resolves
-whether a session became live in time. `stats()` is a snapshot of the session, lines and streams.
-`close()` says GOODBYE and stops.
+whether a session became live in time. `resumed()` is for an app that its platform suspends: call
+it when the app returns to the foreground, and a session the server has ended meanwhile is replaced
+at once, while one it still holds is redialled (`PROTOCOL.md` section 5.6). `stats()` is a snapshot
+of the session, lines and streams. `close()` says GOODBYE and stops.
 
 `createLineRouter` takes the `Client` options plus:
 

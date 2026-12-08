@@ -4,7 +4,9 @@
 // that a server which lost the session (REJECT, or a second "created") makes the client start a new
 // session, that a line's address is dialled only by a client asked to, and that a session whose
 // every line falls silent is redialled into itself, line by line, with its streams kept and replayed
-// onto the new links. Data over a live session is proven by the conformance suite against the real server.
+// onto the new links, and that a suspended client redials into its session or, after the server's
+// dead time, starts a new one at once. Data over a live session is proven by the conformance suite
+// against the real server.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client, type ClientEvent, type LineStore } from '../src/client.js';
 import { Mode, RejectCode, defaultLimits, encodeReject, type HelloFrame } from '../src/protocol.js';
@@ -244,6 +246,35 @@ describe('client', () => {
       ['up', 1],
       ['up', 1],
     ]);
+  });
+
+  it('redials into the session after a short suspension, and starts a new one after a long one', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.99); // a random wait would take 2 s
+    const { client, log } = start(listFetch(lines('a.app.example', 'b.app.example')));
+    clients.push(client);
+    expect(await client.live(1000)).toBe(true);
+    const id = client.stats().session!.id;
+    let skew = 0;
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + skew);
+
+    skew = 5000; // suspended for 5 s: the server still holds the session
+    expect(client.resumed()).toBe(true);
+    expect(log.join('\n')).toMatch(/resumed after 50\d\d ms suspended; redialling every line/);
+    await vi.waitFor(() => expect(FakeWebSocket.all).toHaveLength(4));
+    const [, , c, d] = FakeWebSocket.all;
+    expect([c.hello!.mode, d.hello!.mode]).toEqual([Mode.Join, Mode.Join]);
+    expect(client.stats().session!.id).toBe(id);
+    expect(client.resumed()).toBe(false); // nothing more to find
+
+    skew += 10_000; // suspended for 10 s: the server has ended it
+    const t = now();
+    expect(client.resumed()).toBe(true);
+    expect(client.stats().lastSessionEnd).toMatch(/^suspended for \d+ ms, at least the server's/);
+    expect(await client.live(1000)).toBe(true);
+    expect(now() - t).toBeLessThan(1000); // no random wait before the new session
+    expect(client.stats().session!.id).not.toBe(id);
+    expect(client.stats().sessionsStarted).toBe(2);
   });
 
   it('refuses a platform it cannot serve as configured', () => {

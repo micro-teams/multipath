@@ -1,8 +1,8 @@
 // The session and its links (src/session.ts, src/link.ts) against an in-memory server half: the
 // replay on attach and its order, the reorder buffer and its bounds, ACKs only on change, the PING
-// rounds, soft down and its catch-up, the silent session, the lenient dead times, the bounded send
-// queue, the end of a session after the server's dead time or on the peer's GOODBYE, the two dial
-// deadlines, and the reason a link's socket failed.
+// rounds, soft down and its catch-up, the silent session, the lenient dead times, a suspension of
+// the client, the bounded send queue, the end of a session after the server's dead time or on the
+// peer's GOODBYE, the two dial deadlines, and the reason a link's socket failed.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
 import {
@@ -37,6 +37,7 @@ function newSession() {
     onLink: (i, up, why) => events.push(`${i} ${up ? 'up' : 'down'} ${why}`),
     onSoft: (i, soft) => events.push(`${i} ${soft ? 'soft' : 'answers'}`),
     onSilent: () => events.push('silent'),
+    onResumed: () => events.push('resumed'),
     onEnd: (why) => (ended = why),
   });
   return { s, delivered, events, ended: () => ended };
@@ -205,6 +206,49 @@ describe('session', () => {
     expect(events.some((e) => e.startsWith('0 down write stuck for 5000 ms'))).toBe(true);
     expect(s.ended).toBe(false);
     s.end('test over');
+  });
+
+  it('lives through a suspension shorter than the server dead time, and asks for a redial', async () => {
+    vi.useFakeTimers();
+    const { s, events } = newSession();
+    const { link, ws } = await dialFakeWithFakeTimers();
+    s.attach(0, link);
+    s.send(bytes(100), false); // outstanding through the suspension: the progress clock must restart
+    const answer = () => ws.receive(encodePong(decodeU64(frames(ws, FrameType.Ping).at(-1)!)));
+    for (let t = 0; t < 1000; t += 100) {
+      answer();
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    const rtt = s.stats().links[0].rttMs;
+    const before = frames(ws, FrameType.Ping).at(-1)!;
+    // The timers stop for 9 s while the clock runs on; the socket hands over the PONG of a PING
+    // sent before the suspension first.
+    vi.setSystemTime(Date.now() + 9000);
+    ws.receive(encodePong(decodeU64(before)));
+    expect(events).toEqual(['0 up ', 'resumed']);
+    expect(s.stats().links[0].rttMs).toBe(rtt); // the 9 s were no round trip
+    await vi.advanceTimersByTimeAsync(50);
+    expect(frames(ws, FrameType.Ping).at(-1)).not.toEqual(before); // a new round at once
+    for (let t = 0; t < 4000; t += 100) {
+      answer();
+      ws.receive(encodeAck(100n));
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(events).toEqual(['0 up ', 'resumed']); // no link dropped, not silent, not ended
+    expect(s.ended).toBe(false);
+    s.end('test over');
+  });
+
+  it('ends at once after a suspension of the server dead time', async () => {
+    vi.useFakeTimers();
+    const { s, events, ended } = newSession();
+    const { link } = await dialFakeWithFakeTimers();
+    s.attach(0, link);
+    await vi.advanceTimersByTimeAsync(100);
+    vi.setSystemTime(Date.now() + 10_000);
+    expect(s.resumed(Date.now())).toBe(true);
+    expect(ended()).toMatch(/^suspended for 100\d\d ms, at least the server's dead time/);
+    expect(events).not.toContain('resumed');
   });
 
   it('ends at once on the peer GOODBYE, and sends GOODBYE on its own', async () => {

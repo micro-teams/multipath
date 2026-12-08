@@ -40,6 +40,7 @@
 //   - link.send(frame, end) queues a frame; end is the stream offset after a DATA frame, else 0.
 //     Returns false when the queue is full.
 //   - link.check(now, deadMs) returns why the link is stuck, or null; it also hands queued frames on.
+//   - link.resumed(now) restarts the stuck-write check after a suspension (session.ts).
 //   - link.queued() is the bytes waiting (queue plus bufferedAmount); link.close() closes the socket
 //     and returns whether this call closed it. bytesIn, bytesOut and lastIn are counters for status.
 //
@@ -287,6 +288,11 @@ export class Link {
     if (now - this.drainedAt > deadMs)
       return `write stuck for ${deadMs} ms with ${b} bytes buffered`;
     return null;
+  }
+
+  // resumed starts the stuck-write check again after a suspension, in which nothing could drain.
+  resumed(now: number): void {
+    this.drainedAt = now;
   }
 
   close(): boolean {

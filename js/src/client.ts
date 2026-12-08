@@ -6,14 +6,16 @@
 // and keeps every line dialled for the life of the session: a line that fails is retried with backoff
 // (200 ms to 5 s, with jitter), never given up. When no link answers the session's PING round, every
 // line is dialled again at once into the same session, so a short outage of every line (a network
-// handover, a lift) costs no stream: a line whose link is still attached dials a replacement while
-// the old link stays, and a line waiting out its backoff dials now. When the session ends (the server
-// lost it, the server said goodbye, or no line answered for the server's dead time) its streams fail
-// at once and the client starts a new session;
-// after the server lost the session or said goodbye it first waits a random 0 to 2 s, so the clients
-// of a restarted server do not all return in the same instant. The line list is fetched again for
-// every session and every refreshMs, and the fetched list replaces the old one: new lines are
-// dialled, and the links of lines that left it are closed as soon as a line still in it is up. The
+// handover, a lift) costs no stream; so is every line when the client runs again after it was
+// suspended (an app in the background) for less than the server's dead time. A line whose link is
+// still attached dials a replacement while the old link stays, and a line waiting out its backoff
+// dials now. When the session ends (the server lost it, the server said goodbye, no line answered for
+// the server's dead time, or the client was suspended for that long) its streams fail at once and
+// the client starts a new session; after the server lost the session or said goodbye it first waits
+// a random 0 to 2 s, so the clients of a restarted server do not all return in the same instant.
+// The line list is fetched again for every session and every refreshMs, and the fetched list
+// replaces the old one: new lines are dialled, and the links of lines that left it are closed as
+// soon as a line still in it is up. The
 // last list the entry served is kept (in memory, and in the store across restarts). A new session
 // dials the kept list at once while the entry is asked again, so a slow or unreachable entry delays
 // nothing when the lines themselves work; the entry is asked again with backoff (1 s to 30 s) until
@@ -56,6 +58,9 @@
 //     (websocket.ts), with the entry's host.
 //   - client.live(timeoutMs) resolves true once a session is live (a link is attached), false if none
 //     is within timeoutMs.
+//   - client.resumed() is for a platform that suspends the client (an app in the background): call it
+//     when the client runs again. A suspension is also found by the next tick, within 50 ms; this
+//     finds it before anything else the app does then (PROTOCOL.md section 5.6).
 //   - client.stats() is a ClientStats snapshot: the session (id, state, age, server implementation,
 //     bytes sent, unacknowledged and received, reorder buffer), every line (url, address when it is
 //     dialled, state, whether it is soft
@@ -398,6 +403,14 @@ export class Client {
     }
   }
 
+  // resumed tells the client that its platform has just let it run again (an app back in the
+  // foreground). It looks for a suspension at once rather than at the next tick: a session the server
+  // has ended meanwhile ends now, so the next request waits for a new one instead of failing on the
+  // old one, and a session the server still holds is redialled. It returns whether it found one.
+  resumed(): boolean {
+    return this.current?.session.resumed(Date.now()) ?? false;
+  }
+
   async openWebSocket(path: string, protocols: string[] = []): Promise<MultipathWebSocket> {
     const st = (await this.liveMux()).open();
     return MultipathWebSocket.open(st, path, { host: new URL(this.entry).host, protocols });
@@ -500,10 +513,13 @@ class ClientSession {
       },
       onSilent: () => {
         c.log(`session ${this.id} silent: no line answers; redialling every line into it`);
-        for (const sl of this.slots.values()) {
-          sl.redial = true;
-          sl.wake?.();
-        }
+        this.redialAll();
+      },
+      onResumed: (gapMs) => {
+        c.log(
+          `session ${this.id} resumed after ${gapMs} ms suspended; redialling every line into it`,
+        );
+        this.redialAll();
       },
       onEnd: (why) => {
         this.stop.abort();
@@ -517,6 +533,15 @@ class ClientSession {
     c.log(`session ${this.id} start over ${lines.length} lines`);
     c.emit({ type: 'session-start', session: this.id, lines: lines.length });
     this.applyLines(lines);
+  }
+
+  // redialAll dials every line again into this session, while the links still attached stay until
+  // their replacements are up.
+  private redialAll(): void {
+    for (const sl of this.slots.values()) {
+      sl.redial = true;
+      sl.wake?.();
+    }
   }
 
   isLive(): boolean {

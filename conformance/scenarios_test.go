@@ -396,3 +396,64 @@ func TestEntryUnreachable(t *testing.T) {
 		})
 	}
 }
+
+// The client process is suspended (SIGSTOP, then SIGCONT), as a phone suspends an app in the
+// background: its timers and sockets stop while the clock and the server run on. After 5 s, less
+// than the server's dead time, the client must not take the suspension for silence of its lines: it
+// redials into the same session, and a request held across the suspension completes. After 12 s the
+// server has ended the session; the client must start a new one at once, without the random delay
+// of a server restart. Only the JavaScript client implements this (PROTOCOL.md section 5.6).
+func TestSuspendedClient(t *testing.T) {
+	if os.Getenv("MP_CLIENT") != "js" {
+		t.Skip("a suspended client is the JavaScript client's rule; multipath-client is not suspended")
+	}
+	s := newStack(t, 2)
+	s.mustGet("/small")
+	suspend := func(d time.Duration) time.Time {
+		if err := s.client.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(d)
+		if err := s.client.cmd.Process.Signal(syscall.SIGCONT); err != nil {
+			t.Fatal(err)
+		}
+		return time.Now()
+	}
+
+	held := make(chan error, 1)
+	go func() {
+		b, err := s.request("GET", "/hold?ms=6000", nil, 20*time.Second)
+		if err == nil && string(b) != "ok" {
+			err = fmt.Errorf("answer %q", b)
+		}
+		held <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	resumed := suspend(5 * time.Second)
+	short, err := firstSuccess(s, resumed, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-held; err != nil {
+		t.Fatalf("the request held across a 5 s suspension failed: %v", err)
+	}
+	st := s.clientState()
+	if st.SessionsStarted != 1 || s.mustServer().Sessions != 1 {
+		t.Fatalf("a 5 s suspension cost the session: sessions %d, last end %q", st.SessionsStarted, st.LastSessionEnd)
+	}
+
+	resumed = suspend(12 * time.Second)
+	long, err := firstSuccess(s, resumed, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st = s.clientState()
+	measure(t, "first request after a 5 s suspension %v (same session); after a 12 s suspension %v (sessions %d: %s)",
+		short.Round(time.Millisecond), long.Round(time.Millisecond), st.SessionsStarted, st.LastSessionEnd)
+	if st.SessionsStarted != 2 || !strings.HasPrefix(st.LastSessionEnd, "suspended for ") {
+		t.Fatalf("after a 12 s suspension: sessions %d, last end %q", st.SessionsStarted, st.LastSessionEnd)
+	}
+	if long > 1500*time.Millisecond {
+		t.Fatalf("a new session took %v after a 12 s suspension", long)
+	}
+}
