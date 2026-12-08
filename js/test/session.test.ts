@@ -214,7 +214,10 @@ describe('session', () => {
     const { link, ws } = await dialFakeWithFakeTimers();
     s.attach(0, link);
     s.send(bytes(100), false); // outstanding through the suspension: the progress clock must restart
-    const answer = () => ws.receive(encodePong(decodeU64(frames(ws, FrameType.Ping).at(-1)!)));
+    const answer = () => {
+      const ping = frames(ws, FrameType.Ping).at(-1);
+      if (ping) ws.receive(encodePong(decodeU64(ping)));
+    };
     for (let t = 0; t < 1000; t += 100) {
       answer();
       await vi.advanceTimersByTimeAsync(100);

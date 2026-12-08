@@ -270,7 +270,9 @@ describe('client', () => {
     skew += 10_000; // suspended for 10 s: the server has ended it
     const t = now();
     expect(client.resumed()).toBe(true);
-    expect(client.stats().lastSessionEnd).toMatch(/^suspended for \d+ ms, at least the server's/);
+    await vi.waitFor(() =>
+      expect(client.stats().lastSessionEnd).toMatch(/^suspended for \d+ ms, at least the server's/),
+    );
     expect(await client.live(1000)).toBe(true);
     expect(now() - t).toBeLessThan(1000); // no random wait before the new session
     expect(client.stats().session!.id).not.toBe(id);
